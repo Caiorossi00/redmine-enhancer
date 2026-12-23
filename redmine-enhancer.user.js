@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Redmine Enhancer
 // @namespace    https://github.com/Caiorossi00/redmine-enhancer
-// @version      1.1.0
+// @version      1.2.0
 // @description  Melhorias na página Minhas tarefas do Redmine
 // @match        */redmine/my/page*
 // @run-at       document-idle
@@ -11,10 +11,22 @@
   'use strict';
 
   const CACHE_KEY = 'redmine-enhancer:tasks';
+  const SORT_KEY = 'redmine-enhancer:sort';
   const CACHE_TTL_MS = 10 * 60 * 1000;
   const MAX_CONCURRENT_REQUESTS = 5;
   const LOADING_TEXT = '…';
   const EMPTY_TEXT = '-';
+
+  const STATUS_CLASSES = {
+    'aguardando desenvolvimento': 'status-waiting-dev',
+    'em desenvolvimento': 'status-info',
+    'aguardando back-end': 'status-waiting-backend',
+    'aguardando front-end': 'status-waiting-frontend',
+    'aguardando analise dba': 'status-waiting-dba',
+    'aguardando liberacao p/ testes': 'status-waiting-release',
+    'aguardando teste': 'status-waiting-test',
+    'aguardando finalizacao': 'status-waiting-finish',
+  };
 
   function getTasks() {
     const container = document.querySelector('.mypage-box');
@@ -84,6 +96,22 @@
       sessionStorage.setItem(CACHE_KEY, JSON.stringify(cache));
     } catch (error) {
       console.warn('[Redmine Enhancer] Não foi possível salvar o cache:', error);
+    }
+  }
+
+  function readSort() {
+    try {
+      return JSON.parse(localStorage.getItem(SORT_KEY));
+    } catch {
+      return null;
+    }
+  }
+
+  function writeSort(sort) {
+    try {
+      localStorage.setItem(SORT_KEY, JSON.stringify(sort));
+    } catch (error) {
+      console.warn('[Redmine Enhancer] Não foi possível salvar a ordenação:', error);
     }
   }
 
@@ -277,6 +305,41 @@
           color: #475569;
         }
 
+        .status-waiting-dev {
+          background-color: #facc15;
+          color: #422006;
+        }
+
+        .status-waiting-backend {
+          background-color:rgb(136, 93, 210);
+          color: #ffffff;
+        }
+
+        .status-waiting-frontend {
+          background-color: #db2777;
+          color: #ffffff;
+        }
+
+        .status-waiting-dba {
+          background-color: #c2410c;
+          color: #ffffff;
+        }
+
+        .status-waiting-release {
+          background-color: #22d3ee;
+          color: #083344;
+        }
+
+        .status-waiting-test {
+          background-color: #a3e635;
+          color: #1a2e05;
+        }
+
+        .status-waiting-finish {
+          background-color:rgb(47, 166, 91);
+          color: #ffffff;
+        }
+
         .start-date-column {
           white-space: nowrap;
           color: #64748b;
@@ -319,7 +382,22 @@
     document.head.appendChild(style);
   }
 
+  function normalizeText(text) {
+    return (text || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
   function getStatusClass(status) {
+    const knownClass = STATUS_CLASSES[normalizeText(status)];
+
+    if (knownClass) {
+      return knownClass;
+    }
+
     const value = status?.toLowerCase() || '';
 
     if (
@@ -502,19 +580,23 @@
         .forEach(({ row }) => tbody.appendChild(row));
     }
 
-    headers.forEach((header) => {
-      const isSortable =
-        header.classList.contains('priority-column') ||
-        header.classList.contains('id') ||
-        header.classList.contains('status-column') ||
-        header.classList.contains('start-date-column');
+    const savedSort = readSort();
 
-      if (!isSortable) {
+    headers.forEach((header) => {
+      const columnKey = ['priority-column', 'id', 'status-column', 'start-date-column'].find(
+        (className) => header.classList.contains(className),
+      );
+
+      if (!columnKey) {
         return;
       }
 
       header.classList.add('sortable');
       header.title = 'Clique para ordenar';
+
+      if (savedSort?.column === columnKey && ['asc', 'desc'].includes(savedSort.direction)) {
+        header.dataset.sortDirection = savedSort.direction;
+      }
 
       header.addEventListener('click', (event) => {
         event.preventDefault();
@@ -526,9 +608,12 @@
         });
 
         header.dataset.sortDirection = directionName;
+        writeSort({ column: columnKey, direction: directionName });
         applySort();
       });
     });
+
+    applySort();
 
     return applySort;
   }
