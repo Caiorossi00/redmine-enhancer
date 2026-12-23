@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Redmine Enhancer
 // @namespace    https://github.com/Caiorossi00/redmine-enhancer
-// @version      1.0.0
+// @version      1.1.0
 // @description  Melhorias na página Minhas tarefas do Redmine
 // @match        */redmine/my/page*
 // @run-at       document-idle
@@ -9,6 +9,12 @@
 
 (() => {
   'use strict';
+
+  const CACHE_KEY = 'redmine-enhancer:tasks';
+  const CACHE_TTL_MS = 10 * 60 * 1000;
+  const MAX_CONCURRENT_REQUESTS = 5;
+  const LOADING_TEXT = '…';
+  const EMPTY_TEXT = '-';
 
   function getTasks() {
     const container = document.querySelector('.mypage-box');
@@ -26,6 +32,7 @@
       const link = subject?.querySelector('a');
 
       return {
+        row,
         id: Number(row.id.replace('issue-', '')),
         project: row.querySelector('.project')?.textContent.trim(),
         tracker: row.querySelector('.tracker')?.textContent.trim(),
@@ -53,6 +60,10 @@
     const priority = documentPage.querySelector('td.priority');
     const startDate = documentPage.querySelector('td.start-date');
 
+    if (!subject && !priority && !startDate) {
+      throw new Error(`Dados da tarefa não encontrados em ${url}`);
+    }
+
     return {
       subject: subject?.textContent.trim(),
       priority: priority?.textContent.trim(),
@@ -60,35 +71,97 @@
     };
   }
 
-  async function updateTaskSubjects(tasks) {
-    for (const task of tasks) {
-      try {
-        const details = await getTaskDetails(task.url);
+  function readCache() {
+    try {
+      return JSON.parse(sessionStorage.getItem(CACHE_KEY)) || {};
+    } catch {
+      return {};
+    }
+  }
 
-        task.subject = details.subject;
-        task.priority = details.priority;
-        task.startDate = details.startDate;
+  function writeCache(cache) {
+    try {
+      sessionStorage.setItem(CACHE_KEY, JSON.stringify(cache));
+    } catch (error) {
+      console.warn('[Redmine Enhancer] Não foi possível salvar o cache:', error);
+    }
+  }
 
-        const row = document.querySelector(`#issue-${task.id}`);
-        const subjectLink = row?.querySelector('.subject a');
+  function isCacheValid(entry, task) {
+    return (
+      Boolean(entry) && entry.status === task.status && Date.now() - entry.savedAt < CACHE_TTL_MS
+    );
+  }
 
-        if (subjectLink && details.subject) {
-          subjectLink.textContent = details.subject;
+  async function loadTasks(tasks, { ignoreCache = false } = {}) {
+    const storedCache = readCache();
+    const cache = {};
+    const pending = [];
 
-          const subjectCell = row.querySelector('.subject');
+    tasks.forEach((task) => {
+      const entry = storedCache[task.id];
 
-          subjectCell.childNodes.forEach((node) => {
-            if (node.nodeType === Node.TEXT_NODE) {
-              node.remove();
-            }
-          });
+      if (!ignoreCache && isCacheValid(entry, task)) {
+        cache[task.id] = entry;
+        renderTaskDetails(task, entry.details);
+      } else {
+        pending.push(task);
+      }
+    });
+
+    writeCache(cache);
+
+    async function worker() {
+      while (pending.length > 0) {
+        const task = pending.shift();
+
+        try {
+          const details = await getTaskDetails(task.url);
+
+          renderTaskDetails(task, details);
+          cache[task.id] = { status: task.status, savedAt: Date.now(), details };
+          writeCache(cache);
+        } catch (error) {
+          console.error(`[Redmine Enhancer] Erro na tarefa ${task.id}:`, error);
+          renderTaskError(task);
         }
-      } catch (error) {
-        console.error(`[Redmine Enhancer] Erro na tarefa ${task.id}:`, error);
       }
     }
 
-    console.log('[Redmine Enhancer] Tarefas atualizadas:', tasks);
+    await Promise.all(Array.from({ length: MAX_CONCURRENT_REQUESTS }, worker));
+  }
+
+  function renderTaskDetails(task, details) {
+    const { row } = task;
+    const subjectCell = row.querySelector('td.subject');
+    const subjectLink = subjectCell?.querySelector('a');
+
+    if (subjectLink && details.subject) {
+      subjectLink.textContent = details.subject;
+
+      [...subjectCell.childNodes].forEach((node) => {
+        if (node.nodeType === Node.TEXT_NODE) {
+          node.remove();
+        }
+      });
+    }
+
+    const priorityIndicator = document.createElement('span');
+    priorityIndicator.className = `priority-indicator ${getPriorityClass(details.priority)}`;
+
+    row
+      .querySelector('td.priority-column')
+      .replaceChildren(priorityIndicator, details.priority || EMPTY_TEXT);
+    row.querySelector('td.start-date-column').textContent = details.startDate || EMPTY_TEXT;
+  }
+
+  function renderTaskError(task) {
+    task.row.querySelectorAll('td.priority-column, td.start-date-column').forEach((cell) => {
+      if (cell.textContent === LOADING_TEXT) {
+        cell.textContent = EMPTY_TEXT;
+        cell.title = 'Não foi possível carregar os dados desta tarefa';
+      }
+    });
   }
 
   function addStyles() {
@@ -210,6 +283,16 @@
           font-size: 13px;
         }
 
+        .enhancer-refresh {
+          margin-bottom: 8px;
+          cursor: pointer;
+        }
+
+        .enhancer-refresh:disabled {
+          cursor: default;
+          opacity: 0.6;
+        }
+
         .mypage-box table.list.issues th.sortable {
           cursor: pointer;
           user-select: none;
@@ -263,16 +346,26 @@
     return 'status-default';
   }
 
-  function updateTableUI(tasks) {
+  function getPriorityClass(priority) {
+    const value = priority?.toLowerCase() || '';
+
+    if (value.includes('alta') || value.includes('urgente') || value.includes('imediata')) {
+      return 'priority-high';
+    }
+
+    if (value.includes('baixa')) {
+      return 'priority-low';
+    }
+
+    return 'priority-normal';
+  }
+
+  function buildTableUI(tasks) {
     const table = document.querySelector('.mypage-box table.list.issues');
     const headerRow = table?.querySelector('thead tr');
 
-    if (!table || !headerRow) {
-      return;
-    }
-
-    if (headerRow.querySelector('.enhancer-column')) {
-      return;
+    if (!table || !headerRow || headerRow.querySelector('.enhancer-column')) {
+      return null;
     }
 
     const columns = [
@@ -294,47 +387,41 @@
     });
 
     tasks.forEach((task) => {
-      const row = document.querySelector(`#issue-${task.id}`);
-
-      if (!row) {
-        return;
-      }
+      const { row } = task;
 
       const priorityCell = document.createElement('td');
       priorityCell.className = 'priority-column';
-
-      const priorityIndicator = document.createElement('span');
-      const priority = task.priority?.toLowerCase() || '';
-
-      let priorityClass = 'priority-normal';
-
-      if (priority.includes('alta') || priority.includes('urgente')) {
-        priorityClass = 'priority-high';
-      } else if (priority.includes('baixa')) {
-        priorityClass = 'priority-low';
-      }
-
-      priorityIndicator.className = `priority-indicator ${priorityClass}`;
-      priorityCell.appendChild(priorityIndicator);
-      priorityCell.append(task.priority || '-');
+      priorityCell.textContent = LOADING_TEXT;
 
       const statusCell = document.createElement('td');
       statusCell.className = 'status-column';
 
       const statusBadge = document.createElement('span');
       statusBadge.className = `status-badge ${getStatusClass(task.status)}`;
-      statusBadge.textContent = task.status || '-';
+      statusBadge.textContent = task.status || EMPTY_TEXT;
       statusCell.appendChild(statusBadge);
 
       const startDateCell = document.createElement('td');
       startDateCell.className = 'start-date-column';
-      startDateCell.textContent = task.startDate || '-';
+      startDateCell.textContent = LOADING_TEXT;
 
       row.insertBefore(priorityCell, row.firstChild);
       row.append(statusCell, startDateCell);
     });
 
-    enableTableSorting(table, headerRow);
+    return enableTableSorting(table, headerRow);
+  }
+
+  function addRefreshButton(onRefresh) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'enhancer-refresh';
+    button.title = 'Buscar novamente os dados das tarefas, ignorando o cache';
+    button.addEventListener('click', onRefresh);
+
+    document.querySelector('.mypage-box table.list.issues').before(button);
+
+    return button;
   }
 
   function enableTableSorting(table, headerRow) {
@@ -342,7 +429,7 @@
     const tbody = table.querySelector('tbody');
 
     if (!tbody) {
-      return;
+      return () => {};
     }
 
     const priorityOrder = {
@@ -354,7 +441,9 @@
     };
 
     function getCellValue(row, index) {
-      return row.cells[index]?.textContent.trim() || '';
+      const value = row.cells[index]?.textContent.trim() || '';
+
+      return value === EMPTY_TEXT || value === LOADING_TEXT ? '' : value;
     }
 
     function compareValues(a, b, header, direction) {
@@ -397,6 +486,22 @@
       );
     }
 
+    function applySort() {
+      const columnIndex = headers.findIndex((item) => item.dataset.sortDirection);
+
+      if (columnIndex === -1) {
+        return;
+      }
+
+      const header = headers[columnIndex];
+      const direction = header.dataset.sortDirection === 'asc' ? 1 : -1;
+
+      [...tbody.querySelectorAll('tr.issue')]
+        .map((row, index) => ({ row, index, value: getCellValue(row, columnIndex) }))
+        .sort((a, b) => compareValues(a.value, b.value, header, direction) || a.index - b.index)
+        .forEach(({ row }) => tbody.appendChild(row));
+    }
+
     headers.forEach((header) => {
       const isSortable =
         header.classList.contains('priority-column') ||
@@ -414,47 +519,49 @@
       header.addEventListener('click', (event) => {
         event.preventDefault();
 
-        const currentDirection = header.dataset.sortDirection;
-        const direction = currentDirection === 'asc' ? -1 : 1;
-        const directionName = direction === 1 ? 'asc' : 'desc';
+        const directionName = header.dataset.sortDirection === 'asc' ? 'desc' : 'asc';
 
         headers.forEach((item) => {
           delete item.dataset.sortDirection;
         });
 
         header.dataset.sortDirection = directionName;
-
-        const columnIndex = headers.indexOf(header);
-        const rows = [...tbody.querySelectorAll('tr.issue')];
-
-        const sortedRows = rows
-          .map((row, index) => ({ row, index }))
-          .sort((a, b) => {
-            const valueA = getCellValue(a.row, columnIndex);
-            const valueB = getCellValue(b.row, columnIndex);
-
-            const result = compareValues(valueA, valueB, header, direction);
-
-            return result || a.index - b.index;
-          });
-
-        sortedRows.forEach(({ row }) => {
-          tbody.appendChild(row);
-        });
+        applySort();
       });
     });
+
+    return applySort;
   }
 
   async function init() {
-    addStyles();
-
     const tasks = getTasks();
 
-    console.log('[Redmine Enhancer] Tarefas encontradas:', tasks);
+    if (tasks.length === 0) {
+      return;
+    }
 
-    await updateTaskSubjects(tasks);
+    addStyles();
 
-    updateTableUI(tasks);
+    const applySort = buildTableUI(tasks);
+
+    if (!applySort) {
+      return;
+    }
+
+    async function load(options) {
+      refreshButton.disabled = true;
+      refreshButton.textContent = 'Carregando…';
+
+      await loadTasks(tasks, options);
+      applySort();
+
+      refreshButton.disabled = false;
+      refreshButton.textContent = '↻ Atualizar';
+    }
+
+    const refreshButton = addRefreshButton(() => load({ ignoreCache: true }));
+
+    await load();
   }
 
   init();
